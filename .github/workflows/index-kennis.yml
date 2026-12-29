@@ -1,0 +1,59 @@
+name: Brochures indexeren
+
+# Draait zodra je iets in kennis/bronnen/ toevoegt, wijzigt of verwijdert (of de cracker zelf aanpast), en op aanvraag (Actions -> Brochures indexeren -> Run workflow).
+# Maakt kennis/index.json (stukjes tekst met bron en pagina, plus vectoren om op betekenis te zoeken) en zet dat in de repo.
+on:
+  push:
+    paths:
+      - 'kennis/bronnen/**'
+      - 'tools/build-kennis.mjs'
+      - '.github/workflows/index-kennis.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: index-kennis
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Hulpprogramma's voor pdf en epub
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils unzip
+
+      # Voor de vectoren van het lokale model (die in de app zitten). Mislukt dit, dan krijgt de index enkel de Gemini-vectoren en de tekst.
+      - name: Lokaal model voorbereiden
+        run: npm install --no-save --no-audit --no-fund @huggingface/transformers || echo "::warning::@huggingface/transformers niet geinstalleerd, geen lokale vectoren"
+
+      - name: Index maken
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}   # optioneel: zonder sleutel geen Gemini-vectoren
+          KENNIS_LOCAL: '1'
+        run: node tools/build-kennis.mjs
+
+      - name: Opslaan in de repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add kennis/index.json
+          if git diff --cached --quiet; then
+            echo "Geen wijzigingen om op te slaan."
+          else
+            git commit -m "Brochure-index bijgewerkt"
+            git push
+          fi
+
+      # Een push met het standaard token start GitHub Pages niet altijd vanzelf: vraag de website-build expliciet aan.
+      - name: Website opnieuw bouwen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${{ github.repository }}/pages/builds" || echo "Pagina-build niet aangevraagd (niet erg: Pages bouwt meestal zelf)."

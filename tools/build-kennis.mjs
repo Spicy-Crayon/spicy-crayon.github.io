@@ -3,14 +3,22 @@
 // knipt die in stukjes van ongeveer 200 woorden (met bronnaam en pagina) en schrijft kennis/index.json.
 // De app haalt dat bestand online op (geen APK-build nodig) en zoekt erin als je de assistent iets vraagt.
 // Alleen ingebouwde Node-modules; voor pdf en epub wordt `pdftotext` (poppler-utils) en `unzip` gebruikt (staan op GitHub-runners of worden door de workflow geinstalleerd).
+// Ronde 226: bij elk stukje kunnen ook vectoren ("betekenis") komen, zodat de app op betekenis kan zoeken en niet enkel op woorden:
+//   - Gemini-vectoren als de omgevingsvariabele GEMINI_API_KEY gezet is (GitHub-secret), model gemini-embedding-001, 256 getallen per stukje;
+//   - vectoren van het lokale model (Xenova/multilingual-e5-small, 384 getallen) als KENNIS_LOCAL=1 en het npm-pakket @huggingface/transformers geinstalleerd is.
+// Vectoren die er al in de vorige index.json stonden voor exact dezelfde tekst worden hergebruikt (geen nieuwe aanvragen of rekenwerk voor ongewijzigde brochures).
+// Zonder sleutel en zonder lokaal model is de index gewoon zoals voorheen (enkel tekst).
 // Gebruik:  node tools/build-kennis.mjs [bronmap] [uitvoerbestand]
 import { readdirSync, readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { join, extname, basename } from 'node:path';
 
 const SRC = process.argv[2] || 'kennis/bronnen';
 const OUT = process.argv[3] || 'kennis/index.json';
 const CHUNK_WORDS = 200, MAX_WORDS = 260, OVERLAP = 30, MIN_WORDS = 12;
+const GEMINI_MODEL = 'gemini-embedding-001', GEMINI_DIM = 256, GEMINI_BASE = process.env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com';
+const LOCAL_MODEL = 'Xenova/multilingual-e5-small', LOCAL_DIM = 384;
 const warnings = [];
 const warn = (m) => { warnings.push(m); console.log('::warning::' + m); };
 
@@ -89,6 +97,68 @@ function guessLang(text){
   return best;
 }
 
+// ---- vectoren (Ronde 226) ----
+const sha = (s) => createHash('sha1').update(s).digest('hex');
+function toB64(vec){   // vector normaliseren (lengte 1) en als 8-bit getallen (-127..127) in base64 zetten
+  let n = 0; for (const x of vec) n += x * x; n = Math.sqrt(n) || 1;
+  const q = new Int8Array(vec.length); for (let i = 0; i < vec.length; i++) q[i] = Math.max(-127, Math.min(127, Math.round(vec[i] / n * 127)));
+  return Buffer.from(q.buffer).toString('base64');
+}
+// Test-omgeving (geen echte aanvragen): KENNIS_EMBED_MOCK=1 maakt vectoren uit de woorden zelf. De app gebruikt dezelfde functie in zijn test.
+function mockVec(text, dim){
+  const v = new Float64Array(dim);
+  for (const w of String(text).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').split(' ').filter(x => x.length > 2)){ const h = createHash('md5').update(w.slice(0, 6)).digest(); v[h.readUInt16BE(0) % dim] += 1; v[h.readUInt16BE(2) % dim] += 0.5; }
+  return Array.from(v);
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function geminiEmbed(texts){
+  if (process.env.KENNIS_EMBED_MOCK === '1' && !process.env.GEMINI_API_BASE) return texts.map(t => mockVec(t, GEMINI_DIM));
+  const out = [];
+  for (let i = 0; i < texts.length; i += 50){
+    const part = texts.slice(i, i + 50), body = { requests: part.map(t => ({ model: 'models/' + GEMINI_MODEL, content: { parts: [{ text: t.slice(0, 6000) }] }, taskType: 'RETRIEVAL_DOCUMENT', outputDimensionality: GEMINI_DIM })) };
+    let ok = false, last = '';
+    for (let a = 0; a < 5 && !ok; a++){
+      try {
+        const r = await fetch(`${GEMINI_BASE}/v1beta/models/${GEMINI_MODEL}:batchEmbedContents`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY || '' }, body: JSON.stringify(body) });
+        if (r.ok){ const j = await r.json(); if (!j.embeddings || j.embeddings.length !== part.length) throw new Error('onverwacht antwoord'); j.embeddings.forEach(e => out.push(e.values)); ok = true; }
+        else { last = `HTTP ${r.status} ${(await r.text()).slice(0, 160).replace(/\s+/g, ' ')}`; if (r.status === 400 || r.status === 403) break; await sleep(2000 * (a + 1) ** 2); }
+      } catch (e){ last = String(e.message || e); await sleep(2000 * (a + 1)); }
+    }
+    if (!ok) throw new Error('Gemini-vectoren mislukt: ' + last);
+    if (i + 50 < texts.length) await sleep(700);   // gratis sleutels hebben een snelheidslimiet
+  }
+  return out;
+}
+let localExtractor = null;
+async function localEmbed(texts){
+  if (process.env.KENNIS_EMBED_MOCK === '1') return texts.map(t => mockVec('p ' + t, LOCAL_DIM));
+  if (!localExtractor){ const { pipeline } = await import('@huggingface/transformers'); localExtractor = await pipeline('feature-extraction', LOCAL_MODEL, { dtype: 'q8' }); }
+  const out = [];
+  for (let i = 0; i < texts.length; i += 8){
+    const t = await localExtractor(texts.slice(i, i + 8).map(x => 'passage: ' + x), { pooling: 'mean', normalize: true });
+    const rows = t.tolist(); rows.forEach(r => out.push(r));
+  }
+  return out;
+}
+async function addVectors(chunks, prev){
+  const wantG = !!process.env.GEMINI_API_KEY || (process.env.KENNIS_EMBED_MOCK === '1' && process.env.KENNIS_EMBED_G !== '0'), wantL = process.env.KENNIS_LOCAL === '1';
+  const vec = {};
+  const old = new Map();   // hergebruik uit de vorige index (zelfde tekst, zelfde model en afmeting)
+  if (prev && prev.vec && Array.isArray(prev.chunks)) prev.chunks.forEach(c => old.set(sha(c.t), c));
+  for (const [key, want, model, dim, fn] of [['g', wantG, GEMINI_MODEL, GEMINI_DIM, geminiEmbed], ['l', wantL, LOCAL_MODEL, LOCAL_DIM, localEmbed]]){
+    if (!want) continue;
+    const same = prev && prev.vec && prev.vec[key === 'g' ? 'gemini' : 'local'] && prev.vec[key === 'g' ? 'gemini' : 'local'].model === model && prev.vec[key === 'g' ? 'gemini' : 'local'].dim === dim;
+    const todo = [];
+    chunks.forEach((c, i) => { const o = same ? old.get(sha(c.t)) : null; if (o && o[key]) c[key] = o[key]; else todo.push(i); });
+    console.log(`${model}: ${chunks.length - todo.length} stukjes hergebruikt, ${todo.length} nieuw te berekenen.`);
+    try {
+      if (todo.length){ const vs = await fn(todo.map(i => chunks[i].t)); todo.forEach((i, k) => { chunks[i][key] = toB64(vs[k]); }); }
+      vec[key === 'g' ? 'gemini' : 'local'] = { model, dim };
+    } catch (e){ warn(`${model}: ${String(e.message || e).split('\n')[0]}. De index krijgt hiervoor geen vectoren, de app zoekt dan op woorden.`); chunks.forEach(c => { delete c[key]; }); }
+  }
+  return vec;
+}
+
 const info = (() => { try { return JSON.parse(readFileSync(join(SRC, '_info.json'), 'utf8')); } catch { return {}; } })();
 const files = existsSync(SRC) ? readdirSync(SRC).filter(f => !f.startsWith('.') && !f.startsWith('_') && statSync(join(SRC, f)).isFile()).sort((a, b) => a.localeCompare(b, 'en')) : [];
 const docs = [], chunks = [];
@@ -107,15 +177,17 @@ for (const f of files){
   const i = info[f] || {};
   docs.push({ title: i.titel || i.title || f.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' '), file: f, lang: i.taal || i.lang || guessLang(all), url: i.url || '', license: i.licentie || i.license || '', pages: pages.length });
 }
-// Documenten zonder tekst eruit; stukjes krijgen een nieuw documentnummer.
+// Documenten zonder tekst eruit; stukjes krijgen een nieuw documentnummer. De volgorde van de stukjes blijft: per document, per pagina (de app gebruikt de buren).
 const keep = docs.map((d, i) => d ? i : -1), remap = new Map(); let n = 0;
 keep.forEach(i => { if (i >= 0) remap.set(i, n++); });
 const outDocs = docs.filter(Boolean), outChunks = chunks.map(c => ({ d: remap.get(c.d), p: c.p, t: c.t }));
-const result = { version: 1, built: new Date().toISOString(), docs: outDocs, chunks: outChunks, warnings };
 let prev = null; try { prev = JSON.parse(readFileSync(OUT, 'utf8')); } catch {}
+const vec = outChunks.length ? await addVectors(outChunks, prev) : {};
+const result = { version: Object.keys(vec).length ? 2 : 1, built: new Date().toISOString(), docs: outDocs, chunks: outChunks, warnings };
+if (Object.keys(vec).length) result.vec = vec;
 const same = (a, b) => a && JSON.stringify({ ...a, built: 0 }) === JSON.stringify({ ...b, built: 0 });
 if (same(prev, result)) console.log('Geen wijzigingen in de index.');
 else writeFileSync(OUT, JSON.stringify(result));   // niet netjes ingesprongen: kleiner om te downloaden
 const kb = Math.round(Buffer.byteLength(JSON.stringify(result)) / 1024);
-console.log(`${outDocs.length} documenten, ${outChunks.length} stukjes, ${kb} kB, ${warnings.length} waarschuwing(en).`);
-if (kb > 8000) warn(`index.json is ${kb} kB: groot voor een telefoon. Splits de brochures of laat minder belangrijke weg.`);
+console.log(`${outDocs.length} documenten, ${outChunks.length} stukjes, ${Object.keys(vec).join(' + ') || 'geen vectoren'}, ${kb} kB, ${warnings.length} waarschuwing(en).`);
+if (kb > 12000) warn(`index.json is ${kb} kB: groot voor een telefoon. Splits de brochures of laat minder belangrijke weg.`);
