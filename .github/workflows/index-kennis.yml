@@ -56,4 +56,5 @@ jobs:
       - name: Website opnieuw bouwen
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api -X POST "repos/${{ github.repository }}/pages/builds" || echo "Pagina-build niet aangevraagd (niet erg: Pages bouwt meestal zelf)."
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/pages/builds" || echo "Pagina-build niet aangevraagd (niet erg, Pages bouwt meestal zelf)."
