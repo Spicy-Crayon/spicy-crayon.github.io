@@ -17,7 +17,7 @@ import { join, extname, basename } from 'node:path';
 const SRC = process.argv[2] || 'kennis/bronnen';
 const OUT = process.argv[3] || 'kennis/index.json';
 const CHUNK_WORDS = 200, MAX_WORDS = 260, OVERLAP = 30, MIN_WORDS = 12;
-const GEMINI_MODEL = 'gemini-embedding-001', GEMINI_DIM = 256, GEMINI_BASE = process.env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com';
+const GEMINI_BATCH = Number(process.env.GEMINI_BATCH) || 25, GSCALE = process.env.GEMINI_SLEEP_SCALE === undefined ? 1 : Number(process.env.GEMINI_SLEEP_SCALE), GEMINI_MODEL = 'gemini-embedding-001', GEMINI_DIM = 256, GEMINI_BASE = process.env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com';
 const LOCAL_MODEL = 'Xenova/multilingual-e5-small', LOCAL_DIM = 384;
 const warnings = [];
 const warn = (m) => { warnings.push(m); console.log('::warning::' + m); };
@@ -114,18 +114,18 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 async function geminiEmbed(texts){
   if (process.env.KENNIS_EMBED_MOCK === '1' && !process.env.GEMINI_API_BASE) return texts.map(t => mockVec(t, GEMINI_DIM));
   const out = [];
-  for (let i = 0; i < texts.length; i += 50){
-    const part = texts.slice(i, i + 50), body = { requests: part.map(t => ({ model: 'models/' + GEMINI_MODEL, content: { parts: [{ text: t.slice(0, 6000) }] }, taskType: 'RETRIEVAL_DOCUMENT', outputDimensionality: GEMINI_DIM })) };
+  for (let i = 0; i < texts.length; i += GEMINI_BATCH){
+    const part = texts.slice(i, i + GEMINI_BATCH), body = { requests: part.map(t => ({ model: 'models/' + GEMINI_MODEL, content: { parts: [{ text: t.slice(0, 6000) }] }, taskType: 'RETRIEVAL_DOCUMENT', outputDimensionality: GEMINI_DIM })) };
     let ok = false, last = '';
-    for (let a = 0; a < 5 && !ok; a++){
+    for (let a = 0; a < 6 && !ok; a++){
       try {
         const r = await fetch(`${GEMINI_BASE}/v1beta/models/${GEMINI_MODEL}:batchEmbedContents`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY || '' }, body: JSON.stringify(body) });
         if (r.ok){ const j = await r.json(); if (!j.embeddings || j.embeddings.length !== part.length) throw new Error('onverwacht antwoord'); j.embeddings.forEach(e => out.push(e.values)); ok = true; }
-        else { last = `HTTP ${r.status} ${(await r.text()).slice(0, 160).replace(/\s+/g, ' ')}`; if (r.status === 400 || r.status === 403) break; await sleep(2000 * (a + 1) ** 2); }
-      } catch (e){ last = String(e.message || e); await sleep(2000 * (a + 1)); }
+        else { last = `HTTP ${r.status} ${(await r.text()).slice(0, 160).replace(/\s+/g, ' ')}`; if (r.status === 400 || r.status === 403) break; await sleep(GSCALE * r.status === 429 ? 65000 : 2000 * (a + 1) ** 2); }   // 429: de gratis laag telt per minuut, dus een volle minuut wachten
+      } catch (e){ last = String(e.message || e); await sleep(GSCALE * 2000 * (a + 1)); }
     }
-    if (!ok) throw new Error('Gemini-vectoren mislukt: ' + last);
-    if (i + 50 < texts.length) await sleep(700);   // gratis sleutels hebben een snelheidslimiet
+    if (!ok){ out.err = 'Gemini-vectoren mislukt: ' + last; return out; }   // wat al gelukt is blijft bewaard (de volgende run vult de rest aan)
+    if (i + GEMINI_BATCH < texts.length) await sleep(GSCALE * 2000);   // gratis sleutels hebben een snelheidslimiet
   }
   return out;
 }
@@ -152,7 +152,14 @@ async function addVectors(chunks, prev){
     chunks.forEach((c, i) => { const o = same ? old.get(sha(c.t)) : null; if (o && o[key]) c[key] = o[key]; else todo.push(i); });
     console.log(`${model}: ${chunks.length - todo.length} stukjes hergebruikt, ${todo.length} nieuw te berekenen.`);
     try {
-      if (todo.length){ const vs = await fn(todo.map(i => chunks[i].t)); todo.forEach((i, k) => { chunks[i][key] = toB64(vs[k]); }); }
+      if (todo.length){
+        const vs = await fn(todo.map(i => chunks[i].t));
+        todo.forEach((i, k) => { if (vs[k]) chunks[i][key] = toB64(vs[k]); });
+        if (vs.err){
+          if (!vs.length) throw new Error(vs.err);
+          warn(`${model}: ${vs.length} van ${todo.length} nieuwe stukjes gelukt (${vs.err.slice(0, 120)}). Start de workflow later opnieuw: het afgewerkte deel wordt hergebruikt, de rest zoekt intussen op woorden.`);
+        }
+      }
       vec[key === 'g' ? 'gemini' : 'local'] = { model, dim };
     } catch (e){ warn(`${model}: ${String(e.message || e).split('\n')[0]}. De index krijgt hiervoor geen vectoren, de app zoekt dan op woorden.`); chunks.forEach(c => { delete c[key]; }); }
   }
